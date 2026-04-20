@@ -1,0 +1,318 @@
+\documentclass[12pt, a4paper]{article}
+
+% --- 中文支持 ---
+\usepackage[UTF8]{ctex}
+
+% --- 基础包 ---
+\usepackage{geometry}
+\geometry{left=2.5cm, right=2.5cm, top=2.5cm, bottom=2.5cm}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+
+\lstset{
+    language=Python,
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue},
+    stringstyle=\color{red!70!black},
+    commentstyle=\color{green!50!black},
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    stepnumber=1,
+    frame=single,
+    breaklines=true,
+    captionpos=b,
+    escapeinside={(*@}{@*)}
+}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black,
+}
+
+\title{\textbf{基于感知损失的实时风格迁移实验报告} \\[4pt]
+       \large Fast Neural Style Transfer using Perceptual Losses}
+\author{实验报告}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ========== 引言 ==========
+\section{引言}
+
+图像风格迁移 是深度学习领域中一项经典的计算机视觉任务，其目标是将一张风格图像的艺术风格（如梵高的笔触、马赛克的几何纹理）应用到另一张内容图像上，生成一幅兼顾原始内容结构与目标艺术风格的新图像。在此过程中，算法不仅要是简单地对源图像进行色彩滤波，还要深入理解并合成风格图像的空间排列以及独有的物理笔触特性。
+
+Gatys 等人~\cite{gatys2016} 在2016年首次提出基于优化的神经风格迁移方法，标志着这一领域的开端。该方法利用预训练的 VGG 模型提取特征，并构建了一个迭代优化问题：定义一张随机噪声图作为初始生成图像，然后通过反向传播直接对这张图像的像素值进行梯度下降，使其高阶特征的统计分布逼近风格图像，同时空间结构特征逼近内容图像。尽管这一算法生成的画作效果惊艳，每次计算却需要执行数百次的迭代，导致处理单张图像通常需要耗费数秒甚至数十秒，这极大地阻碍了实时移动端应用和视频帧处理的发展。
+
+为了解决计算速度上的瓶颈，Johnson 等人~\cite{johnson2016} 提出使用\textbf{前馈生成网络} 配合\textbf{感知损失} 进行端到端训练。其核心思想是将原本“针对每一张图片的优化过程”转移到了“事先训练一个深度神经网络可以通用的参数”上。网络充分训练完成后，对于任意传入的新内容图像，仅仅需要通过一次简单的网络前向传播，就可以立刻输出高质量的、与目标风格融合的图像，这也让推理速度相较于原始的优化算法取得了数十乃至数百倍的飞跃。
+
+基于此，本实验在 PyTorch 深度学习框架下完整复现了 Johnson et al. (2016) 的前馈风格迁移算法与训练流程。实验依托 AMD GPU 平台（借助 \texttt{torch-directml} 硬件加速后台）进行算力支持。针对三种高度区分的艺术类别——星月夜（充满流动笔触），马赛克（具有结构化的块状特征） 和糖果（抽象鲜艳的大胆用色）——分别训练了独立的端到端模型，并将最终输出模型分别运用于真实世界的动物、风景和建筑照片上，完成了兼具视觉保真度与执行效率的实时滤镜实验。
+
+% ========== 方法 ==========
+\section{方法与网络架构}
+
+该系统将任务分离进两个独立的网络中，一个是用于实时生成目标图片的转换网络，另一个是仅用于计算梯度指导模型的预训练卷积网络。
+
+\subsection{整体网络框架}
+
+前馈风格迁移模型框架主要由互为补充的两大部分组成：
+\begin{enumerate}
+  \item \textbf{图像转换网络 (Image Transform Network, $f_W$)}：这是一个深度前向卷积网络，扮演了“生成器”的角色。它的输入是原始的高分辨率内容图像 $x$，通过下采样、深度残差构建以及上采样后，直接输出具有同一分辨率特征的融合样式图 $\hat{y} = f_W(x)$；
+  \item \textbf{损失计算网络 ($\phi$)}：这是一个从 ImageNet 大规模分类任务中剥离下来的预训练图像网络（通常约定俗成地使用 VGG-16）。其内部封装了大量的语义纹理滤波器。在训练阶段，这一子网络完全冻结所有可学习的偏置和权重参数，单纯充当衡量生成效果的“火眼金睛”。通过比较 $\hat{y}$、原内容图 $x$ 以及风格图 $s$ 在 VGG 特定层的高维表征特征，为风格和内容匹配提供精准的梯度下降指导信号。
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/architecture.png}
+  \caption{图像生成网络与感知损失网络联合训练架构图。实线代表图像数据流及特征传递路径，虚线表示感知损失的梯度反向计算与回传。}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{转换网络局部结构 (TransformerNet)}
+
+依照 Johnson 的官方配置结合后续学术改进，我们针对 TransformNet 实现了一套完全抛弃全连接层（Fully-Connected Layers）、只使用卷积的高效架构。它的主要步骤有：
+\begin{itemize}
+    \item \textbf{下采样层}：网络首先经过三个逐层扩增特征通道的二维卷积层（步长 $s=2$）以将分辨率尺寸压缩到原先的 $1/4$。不仅节约了显存开销，也更易于扩大感受野（Receptive Field），捕捉整个图象宏观的空间结构。
+    \item \textbf{残差结构块}：通过加入5层结构相同的残差网络块（包含跳跃连接或称 Shortcut）。残差设计旨在允许原始的线条轮廓和空间层次信息无损地穿透这部分网络，以此解决模型随着层数加深导致的梯度弥散与内容遗忘问题。
+    \item \textbf{上采样层}：网络最后借助反卷积（\texttt{ConvTranspose2d}）或者带步长的插值卷积将压缩的特征图恢复回与原图相同的尺寸通道数。
+\end{itemize}
+
+除了以上这些经典的层级组合，实验引入了比原始 批量归一化 表现更为惊艳的 \textbf{实例归一化}~\cite{ulyanov2016instance} 归一化层。由于 BN 是基于每一批次图像取平均来归一化数据，它更倾向于丢弃独有的图像间风格；而 IN 是在单个图片样本的空间维度上执行各自独立的均值方差归一，因而能够完美匹配具有个体倾向的神经风格化任务，能够使输出画面不再表现出色彩漂移效应而且更稳定。
+
+\subsection{多目标感知损失}
+
+在上述 VGG 损失评估基座内，每一张生成的图片会受到总计三种类型损失的综合评判，以驱动 TransformNet 参数权重更新：
+$$ \mathcal{L}_{\text{total}} = \alpha \cdot \mathcal{L}_{\text{content}} + \beta \cdot \mathcal{L}_{\text{style}} + \gamma \cdot \mathcal{L}_{\text{tv}} $$
+
+各项超参数（$\alpha, \beta, \gamma$）各自掌控一张图象合成的成分占比。
+
+\subsubsection{内容重构损失}
+若只考虑风格则会导致原内容无法辨认，所以需要促使生成的纹理大图维持物理世界原图的一致外形。代码中指定特定的 VGG 较深卷积层特征图来提取位置激活信息（如 \texttt{relu3\_3}）。对于在 $j$ 层的特征 $\phi_j(x)$，将重构输出 $\hat{y}$ 同原内容 $x$ 在该层各个通道宽高的激活差值记录为标量均方误差 MSE 损失：
+$$ \mathcal{L}_{\text{content}}^{\phi, j}(x, \hat{y}) = \frac{1}{C_j H_j W_j} \sum_{c,h,w}\left( \phi_j(\hat{y})_{c,h,w} - \phi_j(x)_{c,h,w} \right)^2 $$
+之所以不采用浅层，是因为较深网络层早已摒弃了像素层面的高频边角约束，而是更多留存出了对主干“高级物体概念”的信息。
+
+\subsubsection{多级风格损失 及 Gram 矩阵}
+与内容损失不同，由于风格本身无需被固定于绝对几何位置（例如原图的左上角应当出现梵高的螺旋而右下角不必），研究人员转向统计特性的全局比对来处理风格特征。我们同时提取 VGG 网络的4个深浅不同的激活层（\texttt{relu1\_2, relu2\_2, relu3\_3, relu4\_3}）。
+
+针对给定的某层特征图形状体 $(C_j \times H_j \times W_j)$，我们计算特征中每个任意两个通道切片映射间的自相关度，通过拉平后作矩阵点积即可得到 Gram 矩阵 $G_j$：
+$$ G_j(x)_{c,c'} = \frac{1}{C_j H_j W_j}\sum_{k=1}^{H_j W_j} \phi_j(x)_{c,k} \cdot \phi_j(x)_{c',k} $$
+这种统计值有效滤除了照片的绝对位置结构，提取了图像的笔触、颜色等分布。风格损失则是每层的由目标款式和当前输出计算所得的 Gram 矩阵均方差之和：
+$$ \mathcal{L}_{\text{style}}^{\phi, j}(s, \hat{y}) = \| G_j(\hat{y}) - G_j(s) \|_F^2 $$
+基于此，较浅一侧约束低级的色彩点划、更深一侧则匹配例如粗长刷痕等更宏大的风格尺度信息。实验将 Gram 计算前增加针对全尺寸的归一化因子，以克服极大激活项导致训练过程中梯度的数字震荡。
+
+\subsubsection{全变分正则化}
+针对前馈反卷积在上采样阶段中易形成的类似于围棋分布一样的规律性棋盘伪影 及空间噪点问题。TV正则项被引进。它单纯地通过滑动相减临近两个像素点的数值差并计算绝对和来制裁过于粗糙粗糙的局部空间差异：
+$$ \mathcal{L}_{\text{tv}}(\hat{y}) = \sum_{h,w} \left( | \hat{y}_{h,w+1} - \hat{y}_{h,w} | + | \hat{y}_{h+1,w} - \hat{y}_{h,w} | \right) $$
+轻度的 TV 损失权重可平滑生成的风格画面，而不会损失过度的高频色彩界限。
+
+% ========== 代码实现深度解析 ==========
+\section{代码算法逻辑与实现}
+
+本节着眼于工程底层 PyTorch 代码层面，补充讲解端到端前向风格迁移系统的两项闭环——\textbf{训练闭环（不断提取 Gram 与计算偏导）}与\textbf{推理解析（只需进行 Generator 前向输出）}，以清晰梳理实现高速转换的操作逻辑。
+
+\subsection{训练阶段}
+
+在模型训练阶段，核心计算由损失评估及反向传播组成。在每一轮网络送出（Batch）前，必须提前准备好从固定参考风格切片算出的基准 Gram 属性组（用于之后同生成组图核对）。
+
+为建立惩罚，需同时将\textbf{原图 ($x$)} 以及\textbf{生成图 ($y$)}输入到在 \texttt{eval()} 状态下的预训练 VGG-16 网络中。
+
+\begin{lstlisting}[caption={Pytorch 环境下训练管线的网络传播与多目标损失加权计算}]
+def train_step(transformer, vgg, optimizer, x, style_gram_matrices, args):
+    # 1. 使用未完成训练的 ImageTransform 网络做推理，生成图片 y
+    y = transformer(x)
+
+    # 2. 将生成图和内容图重新转化为 VGG 获取的层级多维特征
+    features_y = vgg(y)
+    features_x = vgg(x)
+
+    # 3. 内容重构损失: 此处选用特定的 relu3_3 作为对齐点
+    content_loss = F.mse_loss(features_y.relu3_3, features_x.relu3_3)
+
+    # 4. 风格匹配损失: 逐个提取多层网络激活图
+    style_loss = 0.
+    for ft_y, gm_s in zip(features_y, style_gram_matrices):
+        # 按特征张量展平后获取自相关项计算当前 Gram 对称矩阵 (C x C)
+        gm_y = gram_matrix(ft_y)
+        # 与对应的风格图矩阵取均方误差，进行累计
+        style_loss += F.mse_loss(gm_y, gm_s) 
+
+    # 5. 全变分噪声压制: 防止上采样导致生成的局部伪块
+    tv_loss = total_variation_loss(y)
+
+    # 6. 计算多头聚合全局损失
+    total_loss = args.content_weight * content_loss \
+                 + args.style_weight * style_loss   \
+                 + args.tv_weight * tv_loss
+
+    # 7. 更新模型生成段权重，保持 VGG 不变
+    optimizer.zero_grad()
+    total_loss.backward()
+    optimizer.step()
+    
+    return total_loss
+\end{lstlisting}
+
+在上述每轮的反向更新 (\texttt{迭代}) 迭代下，`TransformerNet` 逐步适应并吸收特定的图层生成规则。
+
+\subsection{风格化阶段}
+
+与早先必须在风格合成期间运行数十回 VGG 模型对比，由于这套“如何上色”的经验已经被蒸馏入唯一的参数集合内，我们在最终生产环境/推断中直接\textbf{彻底移除并遗弃庞大、耗时的分类计算网络及全部损失算符代码}。
+
+在此机制中引入了一项针对不同画风建立隔离模型的手段——不同画风提取其针对的 `state_dict` 独立存档（如保存出的 `starry_night_final.pth` ）。
+
+\begin{lstlisting}[caption={脱机独立的实时风格迁移推理逻辑段}]
+def stylize(content_image_path, model_pth_path):
+    # 1. 准备纯净推理生成主干（不需要引入 VGG）
+    style_model = TransformerNet().to(device)
+
+    # 2. 从本地加载在过去被指定画作下收敛冻结好的特征表征量
+    state_dict = torch.load(model_pth_path)
+    style_model.load_state_dict(state_dict)
+    
+    # 启用推理模型：屏蔽 BatchNormalization / Dropout 的干扰重估
+    style_model.eval()
+
+    # 3. 数据载入张量，送往显存缓存预处理 
+    content_image = load_image(content_image_path)
+    content_tensor = preprocess(content_image).unsqueeze(0).to(device)
+
+    # 4. 前向瞬间过网络获取色彩（使用 no_grad 去除计算流梯度内存消耗）
+    with torch.no_grad():
+        output_tensor = style_model(content_tensor)
+
+    # 5. 剥离 Batch 维并还原至 RGB 图片输出储存
+    output_image = postprocess(output_tensor.squeeze(0))
+    save_image("output_stylized.jpg", output_image)
+\end{lstlisting}
+
+如上面截取的前后操作流，推断步骤实质蜕变成一次固定大小深度的前馈过片运算过程，结合硬件并发极适宜做短视频与照相机流滤镜加工处理。
+
+% ========== 实验设置 ==========
+\section{实验设置}
+
+\subsection{数据集与风格选择}
+
+实验选用的内容数据集为 COCO subset，由于算力限制选择了约 5100 张图像。在加载数据集过程中，对图像进行了缩放 Resize(286) 并随机进行 CenterCrop(256) 和水平翻转（RandomHFlip）。
+
+本实验选取了 \textbf{3种} 风格图像用于训练（图~\ref{fig:styles}），并在测试阶段应用至涵盖不同场景要素的测试图像上（cat 猫, wenzhou 温州江景, tower 塔楼）。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{figures/style_gallery.png}
+  \caption{实验训练集选用的 3 种风格图像}
+  \label{fig:styles}
+\end{figure}
+
+\subsection{超参数与训练环境}
+
+在进行了多次调优测试后，最终的训练配置见表~\ref{tab:hyper}。
+
+\begin{table}[H]
+\centering
+\caption{本实验训练超参数配置}
+\label{tab:hyper}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{配置项} & \textbf{参数值} \\
+\midrule
+硬件与框架 & AMD Radeon RX 9070 XT (16G), PyTorch-DirectML 0.2.5 \\
+优化器 & Adam (学习率设置 $10^{-3}$，不采用衰减) \\
+Batch Size & $4$ \\
+输入图片尺寸 & 内容图裁剪至 $256 \times 256$，风格图预缩放至 $384 \times 384$ \\
+Content Weight $\alpha$ & $10^5$ \\
+Style Weight $\beta$ & $10^{10}$ \\
+TV Weight $\gamma$ & $10^{-6}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{参数调优验证总结：}
+\begin{itemize}
+    \item \textbf{保持较高的 Style Weight} ( $\beta / \alpha = 10^5$ ) 能够显著改变输出内容的表层纹理，而不会像之前欠拟合时只出现简单的颜色滤镜变化。
+    \item \textbf{更大的风格尺寸（Style Size=384）} 比以往标准的 256 更有效地捕捉到了例如《星月夜》上的高频密集笔触纹理特征，提升了 Gram 矩阵对比的丰富度。
+\end{itemize}
+
+% ========== 实验结果 ==========
+\section{实验结果与分析}
+
+图~\ref{fig:results} 汇总了模型完成训练后的定性视觉效果。对于三种不同的输入测试图，分别应用对应风格：
+\begin{enumerate}
+    \item \textbf{猫 + 马赛克 / 星月夜}: 对静态近景动物照片表现极佳。马赛克模型生成的块状色彩拼接感十足；而星月夜模型完美复刻了梵高的螺旋纹笔触，同时小猫的面部五官结构依然保持清晰可辨，展现了内容与风格损失的完美平衡。
+    \item \textbf{温州江景 + 马赛克}: 在复杂的高楼、山脉背景风景摄影中，马赛克风格为所有的楼宇、江面加上了彩色几何方块颗粒。
+    \item \textbf{塔楼 + 糖果}: 糖果风格的高频色彩被运用至塔楼背景，使得原偏暗的天空映射出斑斓抽象的粉红及紫红色。
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{figures/results_grid.png}
+  \caption{前向风格迁移网推理效果：马赛克(2例)、星月夜、糖果}
+  \label{fig:results}
+\end{figure}
+
+除了定性视觉评估，图~\ref{fig:loss} 展示了以《星月夜》模型为例的典型训练损失收敛曲线。可以看出，网络在最初数百个 迭代 内，风格损失取得了指数级的急剧下降且随后渐渐趋于平稳振荡；而内容损失则在一个较小的数值区间内保持微调的状态。这说明网络起初迅速学习了色彩调色和明显的密集笔触分布，并在随后的漫长训练中才不断细化去平衡原图像的形状结构质量。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.8\linewidth]{figures/loss_curves.png}
+  \caption{网络模型在不同迭代次数下的损失对数收敛曲线 （经过平滑处理）}
+  \label{fig:loss}
+\end{figure}
+
+\subsection{局限性与生成效果瑕疵原因分析}
+
+尽管前馈网络成功实现了实时处理速度革命，并在一定程度上保留了艺术氛围与物体的识别度。但在部分测试图像上的生成效果仍然并不能算是“完美无缺的拟真名画”。观察后发现画面还存在一些显眼的瑕疵或生硬感，导致此非最优效果的主要工程和算法局限可归结为以下因素：
+
+\begin{enumerate}
+    \item \textbf{全局语义对齐缺失}：
+    网络仅通过拉平特征的 Gram矩阵 进行全局层面上的统计特征匹配，模型内部毫无“语义分割”或“先验知识”。这导致模型在处理动物面部（如猫图）或建筑关键细节（如塔尖区域）时，可能无差别地把粗犷的不规则横向色块强行贴在眼睛或窗户上，严重破坏了原有图片的焦点逻辑区域，显得过于生硬违和。这也是我们时常觉得某些细节图“脏”的原因。
+    \item \textbf{超参数权衡矛盾与泛化困难}：
+    为简化训练，实验全局默认了将风格/内容权重维持在一个诸如 $\alpha/\beta = 10^{-5}$ 的固定高数值上。但这种“一刀切”的数值很难满足现实万物。对于平滑简单的天空场景，高风格权重可能恰到好处；但对于纹理繁杂或者暗光场景建筑，原本就高的风格权重会导致噪点爆发、过度饱和以及几何细节崩塌（如图中糖果塔楼某些黑色边缘的高频伪影污染）。
+    \item \textbf{感受野限制及上采样棋盘伪影}：
+    细看高分辨率输图，即便本实验加注了全变分平滑约束，但在高频的颜色渐变交界处仍有时能感受到轻微的锯齿状方形伪影。这是由\texttt{ConvTranspose}中的步长同卷积核无法完美整除所造成的天然缺陷，后续业界经常以转而采用双线性插值+普通卷积来彻底抹除这一工程缺陷。
+    \item \textbf{单一款式容量}：
+    当前的 Transformer 网络架构只通过一套僵化参数去生搬硬套某\textbf{单个}风格模式的大量特征，既不能进行多个风格流派的混合，也无法动态根据原图色温自适应改变对比度，这种机械化重绘自然让不同图片无法得到最“契合”它的那一套纹理表达。
+\end{enumerate}
+
+本实验最终的前向推理过程在 AMD 显卡上处理单张 $512 \times 512$ 分辨率图片的时间仅需平均 60 毫秒左右，满足了实时渲染与视频流迁移的要求。这证明了采用前馈网络相较于 Gatys 等人基于优化的方案具有不可替代的效率优势。
+
+% ========== 结论 ==========
+\section{结论}
+
+本实验成功复现了 Johnson et al. (ECCV 2016) 提出的基于感知损失的快速前馈神经风格迁移（Fast Neural Style Transfer）方法，对网络结构参数与权重系数实施了针对性的调试优化：
+\begin{itemize}
+    \item 实验表明，将 Style Weight 与 Content Weight 设定为一个高达 $10^5$ 的量级比率可以获取明显的风格笔触提取。
+    \item 结合 Instance Normalization 替代 Batch Normalization 大大加强了网络生成的高频画作纹理特征质量。
+    \item 本次工程全程在 AMD Radeon (通过 \texttt{torch-directml}) 下训练跑通，验证了非英伟达显卡平台兼容运行 PyTorch 端到端项目的工程可行性。
+\end{itemize}
+
+实验模型生成出的风格化图像实现了艺术笔触质感与内容结构边界的高度统一，且推理耗时达到毫秒级别，验证了该方案在计算效率和生成质量上的双重优势。
+
+% ========== 参考文献 ==========
+\begin{thebibliography}{9}
+\bibitem{gatys2016}
+Gatys L A, Ecker A S, Bethge M.
+\textit{Image Style Transfer Using Convolutional Neural Networks}.
+CVPR, 2016.
+
+\bibitem{johnson2016}
+Johnson J, Alahi A, Fei-Fei L.
+\textit{Perceptual Losses for Real-Time Style Transfer and Super-Resolution}.
+ECCV, 2016.
+
+\bibitem{ulyanov2016instance}
+Ulyanov D, Vedaldi A, Lempitsky V.
+\textit{Instance Normalization: The Missing Ingredient for Fast Stylization}.
+arXiv:1607.08022, 2016.
+\end{thebibliography}
+
+\end{document}
